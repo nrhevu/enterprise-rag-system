@@ -1,73 +1,82 @@
-"""LangGraph chatbot graph builder.
+"""LangGraph chatbot graph builder — ReAct agent with tool-calling.
 
-(This is the LangGraph state graph for the chatbot agent — unrelated to the
-removed GraphRAG knowledge-graph code.)
-
-Graph: START -> Guardrail -> RAG -> END
+Graph: START → guardrail → agent ⇄ tools → END
 """
 
 import logging
-from typing import Optional
+from typing import List, Optional
 
-from langgraph.graph import StateGraph, START, END
-from langgraph.graph.state import CompiledStateGraph
+from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 
-from app.core.agents.state import ChatbotState
+from app.configurations.configurations import settings
 from app.core.agents.nodes.guardrail_node import GuardrailNode
-from app.core.agents.nodes.rag_node import RAGNode
-from app.infrastructure.clients.litellm_client import LiteLLMClient
+from app.core.agents.state import ChatbotState
+from app.core.agents.tools.registry import get_tools
 from app.infrastructure.clients.data_api_client import DataApiClient
 
 
 logger = logging.getLogger(__name__)
 
 
+class AgentNode:
+    """LLM node with tools bound; prepends system prompt on each call."""
+
+    def __init__(self, llm, tools: list, system_prompt: Optional[str] = None):
+        self.llm_with_tools = llm.bind_tools(tools)
+        self.system_prompt = system_prompt
+
+    async def __call__(self, state: ChatbotState) -> dict:
+        messages: List[BaseMessage] = list(state["messages"])
+        if self.system_prompt:
+            messages = [SystemMessage(content=self.system_prompt)] + messages
+        response = await self.llm_with_tools.ainvoke(messages)
+        return {"messages": [response]}
+
+
 def build_chatbot_graph(
-    llm_client: LiteLLMClient,
     data_api_client: DataApiClient,
     model: str = "gemini/gemini-2.0-flash",
     temperature: float = 0.7,
-    system_prompt: str = None,
-    checkpointer: Optional[MemorySaver] = None,
+    system_prompt: Optional[str] = None,
+    checkpointer=None,
     guardrail_node: Optional[GuardrailNode] = None,
-    rag_node: Optional[RAGNode] = None,
 ) -> CompiledStateGraph:
-    """Build the chatbot agent graph.
+    """Build the ReAct chatbot graph.
 
     Args:
-        llm_client: LiteLLM client for LLM calls.
-        data_api_client: Data API client for KB queries.
-        model: LLM model name.
-        temperature: LLM temperature.
-        system_prompt: Custom system prompt.
-        checkpointer: Optional state persistence.
-        guardrail_node: Pre-instantiated guardrail node. Pass in when the
-            caller needs a direct (non-graph) reference (e.g. for token
-            streaming that bypasses the compiled graph).
-        rag_node: Same as above for the RAG node.
+        data_api_client: Used by kb_search tool for self-call queries.
+        model: LLM model name (passed through LiteLLM proxy).
+        temperature: LLM sampling temperature.
+        system_prompt: Injected as SystemMessage before each agent step.
+        checkpointer: State persistence; defaults to MemorySaver.
+        guardrail_node: Pre-instantiated guardrail; created if None.
     """
+    llm = ChatOpenAI(
+        model=model,
+        temperature=temperature,
+        api_key=settings.LITELLM_API_KEY,
+        base_url=settings.LITELLM_API_BASE,
+    )
+    tools = get_tools(data_api_client)
+    agent_node = AgentNode(llm=llm, tools=tools, system_prompt=system_prompt)
+    tool_node = ToolNode(tools)
+
     if guardrail_node is None:
         guardrail_node = GuardrailNode()
-    if rag_node is None:
-        rag_node = RAGNode(
-            llm_client=llm_client,
-            data_api_client=data_api_client,
-            model=model,
-            temperature=temperature,
-            system_prompt=system_prompt or RAGNode.__dict__.get("DEFAULT_SYSTEM_PROMPT", ""),
-        )
 
     builder = StateGraph(ChatbotState)
-    builder.add_node(guardrail_node.name, guardrail_node)
-    builder.add_node(rag_node.name, rag_node)
-    builder.add_edge(START, guardrail_node.name)
-    builder.add_edge(guardrail_node.name, rag_node.name)
-    builder.add_edge(rag_node.name, END)
+    builder.add_node("guardrail", guardrail_node)
+    builder.add_node("agent", agent_node)
+    builder.add_node("tools", tool_node)
+    builder.add_edge(START, "guardrail")
+    builder.add_edge("guardrail", "agent")
+    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_edge("tools", "agent")
 
-    if checkpointer is None:
-        checkpointer = MemorySaver()
-
-    graph = builder.compile(checkpointer=checkpointer)
-    logger.info(f"Chatbot graph built with model: {model}")
-    return graph
+    logger.info("Chatbot ReAct graph built with model: %s", model)
+    return builder.compile(checkpointer=checkpointer or MemorySaver())
