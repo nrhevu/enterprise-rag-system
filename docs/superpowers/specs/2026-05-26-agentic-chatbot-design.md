@@ -42,17 +42,17 @@ Toàn bộ thay đổi nằm trong `data-api/src/app/core/agents/`. Không tạo
 
 ```
 core/agents/
-├── agent.py          ← không đổi
-├── graph_builder.py  ← SỬA: linear graph → ReAct graph
-├── state.py          ← không đổi
+├── agent.py           ← không đổi
+├── graph_builder.py   ← SỬA: linear graph → ReAct graph
+├── state.py           ← không đổi
 ├── nodes/
-│   ├── guardrail.py  ← không đổi
-│   └── rag_node.py   ← XOÁ (logic chuyển vào lightrag_tool)
-└── tools/            ← THƯ MỤC MỚI
-    ├── registry.py       # get_tools(client, kb_ids) → list
-    ├── lightrag_tool.py  # ← v1: factory tạo @tool có closure kb_ids
-    ├── data_tool.py      # ← v2: stub
-    └── chart_tool.py     # ← v2: stub
+│   ├── guardrail.py   ← không đổi
+│   └── rag_node.py    ← XOÁ (logic chuyển vào kb_search_tool)
+└── tools/             ← THƯ MỤC MỚI
+    ├── registry.py        # get_tools(client, kb_ids) → list
+    ├── kb_search_tool.py  # ← v1: factory tạo @tool có closure kb_ids
+    ├── data_tool.py       # ← v2: stub
+    └── chart_tool.py      # ← v2: stub
 ```
 
 ---
@@ -130,21 +130,29 @@ def build_chatbot_graph(
 
 ## 4. Tool Design
 
+### Search pipeline trong data-api
+
+Search **không dùng `lightrag/`**, toàn bộ nằm trong `data-api/`:
+- `DataApiClient.batch_query_knowledge_bases()` → HTTP self-call `POST /api/v1/query/{kb_id}`
+- `QueryService.query()` route theo `kb.parser_config.rag_mode`:
+  - `classic` — pgvector semantic/hybrid/fuzzy (`DocumentEmbeddingsRepository`)
+  - `llm-wiki` — Elasticsearch BM25 + kNN (`ElasticsearchSearchService`)
+
 ### Tại sao dùng factory pattern
 
-`kb_ids` được cấu hình per-agent lúc runtime (lấy từ DB qua `AgentRepository`), không phải hardcode. Tool cần closure để capture `kb_ids` — LLM chỉ gọi `lightrag_search(query="...")` mà không cần biết KB nào.
+`kb_ids` được cấu hình per-agent lúc runtime (lấy từ DB qua `AgentRepository`), không phải hardcode. Tool cần closure để capture `kb_ids` — LLM chỉ gọi `kb_search(query="...")` mà không cần biết KB nào.
 
-### v1: lightrag_tool.py
+### v1: kb_search_tool.py
 
 ```python
 from langchain_core.tools import tool
 from pydantic import Field
 
-def make_lightrag_tool(data_api_client: DataApiClient, kb_ids: list[str]):
+def make_kb_search_tool(data_api_client: DataApiClient, kb_ids: list[str]):
     """Factory: tạo tool có closure over kb_ids."""
 
     @tool
-    async def lightrag_search(
+    async def kb_search(
         query: str = Field(
             description=(
                 "Câu hỏi tường minh, đầy đủ ngữ cảnh nghiệp vụ hàng không, "
@@ -153,14 +161,14 @@ def make_lightrag_tool(data_api_client: DataApiClient, kb_ids: list[str]):
                 "Ví dụ SAI: 'nó quy định gì về điều đó?'"
             )
         ),
-        mode: str = Field(
+        search_type: str = Field(
             default="hybrid",
-            description="Chế độ tìm kiếm: 'hybrid' (mặc định), 'local', 'global', 'naive'",
+            description="Loại search: 'semantic' (vector), 'hybrid' (vector + full-text), 'fuzzy'",
         ),
     ) -> str:
         """
-        Tìm kiếm trong knowledge base tài liệu an toàn hàng không VNA.
-        Dùng khi câu hỏi cần tra cứu quy trình, quy định pháp lý, văn bản ICAO,
+        Tìm kiếm trong knowledge base tài liệu an toàn hàng không VNA (pgvector + ES).
+        Dùng khi cần tra cứu quy trình, quy định pháp lý, văn bản ICAO,
         thông tư CAAV, hoặc hướng dẫn nghiệp vụ nội bộ.
         KHÔNG dùng cho câu hỏi chào hỏi, câu hỏi về lịch sử trò chuyện,
         hoặc câu hỏi không liên quan đến tài liệu hàng không.
@@ -172,7 +180,7 @@ def make_lightrag_tool(data_api_client: DataApiClient, kb_ids: list[str]):
         )
         return _format_results(results)
 
-    return lightrag_search
+    return kb_search
 
 
 def _format_results(results: list[dict]) -> str:
@@ -199,7 +207,7 @@ def _format_results(results: list[dict]) -> str:
 
 ```python
 def get_tools(data_api_client: DataApiClient, kb_ids: list[str]) -> list:
-    tools = [make_lightrag_tool(data_api_client, kb_ids)]
+    tools = [make_kb_search_tool(data_api_client, kb_ids)]
     # tools.append(make_data_tool(...))   # v2: uncomment
     # tools.append(make_chart_tool(...))  # v2: uncomment
     return tools
@@ -277,21 +285,7 @@ router.post("/:agentId/stream", async (req, res, next) => {
 
 ## 8. Docker Compose
 
-Nếu dùng LightRAG server riêng (GraphRAG mode), thêm service vào `docker-compose.yaml`:
-
-```yaml
-lightrag:
-  build: ./lightrag
-  ports: ["9621:9621"]
-  environment:
-    - LLM_BINDING=openai
-    - LLM_MODEL=gpt-4o-mini
-    - EMBEDDING_MODEL=text-embedding-3-small
-  volumes:
-    - lightrag-data:/app/data
-```
-
-`data-api` dùng `DataApiClient` gọi endpoint query có sẵn — `query_service.py` đã route đúng sang LightRAG theo `rag_mode` của KB config. Không cần thêm client mới.
+Không cần thêm service mới. Search pipeline (`pgvector` + `Elasticsearch`) đã chạy trong `docker-compose.yaml` hiện tại qua `data-api`. Không cần lightrag server riêng.
 
 ---
 
