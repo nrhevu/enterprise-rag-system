@@ -1,19 +1,14 @@
-"""
-Chatbot agent wrapper.
-
-Provides a simple interface to interact with the LangGraph agent.
-"""
+"""Chatbot agent wrapper — ReAct agent via LangGraph."""
 
 import logging
-from typing import Dict, Any, Optional, AsyncIterator
+from typing import Any, AsyncIterator, Dict, List, Optional
 
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
-from app.core.agents.state import ChatbotState
 from app.core.agents.graph_builder import build_chatbot_graph
 from app.core.agents.nodes.guardrail_node import GuardrailNode
-from app.core.agents.nodes.rag_node import RAGNode
-from app.infrastructure.clients.litellm_client import LiteLLMClient
+from app.core.agents.state import ChatbotState
+from app.exceptions import GuardrailError
 from app.infrastructure.clients.data_api_client import DataApiClient
 
 
@@ -21,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class ChatbotAgent:
-    """Wrapper for the chatbot LangGraph agent."""
+    """Wrapper for the chatbot LangGraph ReAct agent."""
 
     def __init__(
         self,
@@ -33,44 +28,26 @@ class ChatbotAgent:
         self.temperature = temperature
         self.system_prompt = system_prompt
 
-        self.llm_client = LiteLLMClient()
         self.data_api_client = DataApiClient()
-
-        # Keep raw node instances around for the streaming path. The compiled
-        # graph wraps them in PregelNode objects that aren't directly
-        # callable, so we can't reach back through ``graph.nodes`` to invoke
-        # them token-by-token.
         self._guardrail_node = GuardrailNode()
-        self._rag_node = RAGNode(
-            llm_client=self.llm_client,
-            data_api_client=self.data_api_client,
-            model=model,
-            temperature=temperature,
-            system_prompt=system_prompt or RAGNode.__dict__.get("DEFAULT_SYSTEM_PROMPT", ""),
-        )
 
         self.graph = build_chatbot_graph(
-            llm_client=self.llm_client,
             data_api_client=self.data_api_client,
             model=model,
             temperature=temperature,
             system_prompt=system_prompt,
             guardrail_node=self._guardrail_node,
-            rag_node=self._rag_node,
         )
 
-    async def chat(
+    def _build_initial_state(
         self,
         message: str,
-        kb_ids: list,
-        conversation_id: Optional[str] = None,
-        history: Optional[list] = None,
-    ) -> Dict[str, Any]:
-        """Send a message and get a response."""
-        messages = history or []
+        kb_ids: List[str],
+        history: Optional[List] = None,
+    ) -> ChatbotState:
+        messages = list(history or [])
         messages.append(HumanMessage(content=message))
-
-        initial_state: ChatbotState = {
+        return {
             "messages": messages,
             "agent_id": "",
             "user_id": "",
@@ -79,9 +56,16 @@ class ChatbotAgent:
             "context": None,
         }
 
-        config = {}
-        if conversation_id:
-            config = {"configurable": {"thread_id": conversation_id}}
+    async def chat(
+        self,
+        message: str,
+        kb_ids: List[str],
+        conversation_id: Optional[str] = None,
+        history: Optional[List] = None,
+    ) -> Dict[str, Any]:
+        """Send a message and get a full response."""
+        initial_state = self._build_initial_state(message, kb_ids, history)
+        config = {"configurable": {"thread_id": conversation_id}} if conversation_id else {}
 
         result = await self.graph.ainvoke(initial_state, config=config)
 
@@ -99,34 +83,19 @@ class ChatbotAgent:
     async def stream(
         self,
         message: str,
-        kb_ids: list,
+        kb_ids: List[str],
         conversation_id: Optional[str] = None,
-        history: Optional[list] = None,
+        history: Optional[List] = None,
     ) -> AsyncIterator[str]:
-        """Stream a response.
+        """Stream response tokens via graph.astream_events."""
+        state = self._build_initial_state(message, kb_ids, history)
+        config = {"configurable": {"thread_id": conversation_id}} if conversation_id else {}
 
-        Bypasses the compiled graph for token streaming — runs guardrail
-        then RAG directly so we can yield deltas as they arrive from the
-        LLM (LangGraph's streaming API doesn't surface LLM token streams
-        through its node interface).
-        """
-        messages = history or []
-        messages.append(HumanMessage(content=message))
-
-        initial_state: ChatbotState = {
-            "messages": messages,
-            "agent_id": "",
-            "user_id": "",
-            "kb_ids": kb_ids,
-            "guardrail_passed": False,
-            "context": None,
-        }
-
-        # Guardrail mutates state in-place via its return dict; merge so the
-        # RAG node sees the same flags it would inside the graph.
-        guardrail_update = await self._guardrail_node(initial_state)
-        if isinstance(guardrail_update, dict):
-            initial_state.update(guardrail_update)
-
-        async for chunk in self._rag_node.stream(initial_state):
-            yield chunk
+        try:
+            async for event in self.graph.astream_events(state, config=config, version="v2"):
+                if event["event"] == "on_chat_model_stream":
+                    chunk = event["data"]["chunk"]
+                    if hasattr(chunk, "content") and chunk.content:
+                        yield chunk.content
+        except GuardrailError as e:
+            yield str(e)
