@@ -20,10 +20,6 @@ def make_kb_search_tool(data_api_client: DataApiClient):
                 "Ví dụ SAI: 'nó quy định gì về điều đó?'"
             )
         ),
-        search_type: str = Field(
-            default="hybrid",
-            description="Loại search: 'semantic' (vector), 'hybrid' (vector + full-text), 'fuzzy'",
-        ),
         state: Annotated[dict, InjectedState] = None,
     ) -> str:
         """

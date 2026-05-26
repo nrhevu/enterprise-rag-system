@@ -93,6 +93,12 @@ async def test_kb_search_tool_calls_data_api_with_state_kb_ids():
     assert "relevant doc" in result
 
 
+def test_format_results_empty_list():
+    from app.core.agents.tools.kb_search_tool import _format_results
+
+    assert _format_results([]) == "Không tìm thấy thông tin liên quan."
+
+
 def test_get_tools_returns_one_tool():
     from app.core.agents.tools.registry import get_tools
 
