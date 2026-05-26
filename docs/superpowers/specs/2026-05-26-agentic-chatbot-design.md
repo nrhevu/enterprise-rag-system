@@ -2,18 +2,18 @@
 
 **Date:** 2026-05-26  
 **Status:** Approved  
-**Scope:** v1 — LightRAG Q&A core; v2 hooks dự trù cho Data Query + Chart
+**Scope:** v1 — ReAct agent + LightRAG Q&A trong data-api; v2 hooks dự trù cho Data Query + Chart
 
 ---
 
 ## 1. Mục tiêu
 
-Xây dựng `agent-service` — một Python microservice chứa LangGraph ReAct agent cho hệ thống AI Safety Data Governance của Vietnam Airlines. Agent v1 hỗ trợ hỏi đáp tài liệu an toàn hàng không qua LightRAG với kiến trúc mở rộng được cho các tính năng phân tích dữ liệu và biểu đồ ở v2.
+Nâng cấp LangGraph agent đang có trong `data-api/` từ kiến trúc linear (guardrail → RAG → END) sang **ReAct agent** với tool-calling. Agent v1 hỗ trợ hỏi đáp tài liệu an toàn hàng không qua LightRAG, tự quyết định khi nào cần search, tự rewrite query. Kiến trúc mở rộng được để thêm data query và chart ở v2 mà không sửa graph hay API.
 
 ### Use cases v1
 - UC-1: Hỏi đáp tài liệu (ICAO Annexes, thông tư CAAV, quy trình VNA) bằng tiếng Việt hoặc tiếng Anh
-- UC-2: Agent tự quyết định khi nào cần tra cứu tài liệu, khi nào trả lời trực tiếp
-- UC-3: Agent tự rewrite query thành câu tường minh trước khi search
+- UC-2: Agent tự quyết định khi nào cần tra cứu tài liệu, khi nào trả lời trực tiếp từ context
+- UC-3: LLM tự rewrite query thành câu tường minh trước khi gọi search tool
 
 ### Use cases v2 (dự trù, chưa implement)
 - UC-4: Truy vấn dữ liệu vận hành qua REST API (read-only)
@@ -21,326 +21,308 @@ Xây dựng `agent-service` — một Python microservice chứa LangGraph ReAct
 
 ---
 
-## 2. Kiến trúc tổng thể
+## 2. Phạm vi thay đổi
+
+Toàn bộ thay đổi nằm trong `data-api/src/app/core/agents/`. Không tạo service mới. Không sửa application layer, infrastructure, hay API contract.
+
+### Những gì KHÔNG thay đổi
+
+| Component | Lý do giữ nguyên |
+|---|---|
+| `application/controllers/chatbot_controller.py` | API endpoints `/chat` và `/chat/stream` đã đúng |
+| `application/services/chatbot_service.py` | Conversation history, agent cache, streaming logic hoạt động tốt |
+| `application/services/agent_service.py` | Agent CRUD, KB linking đã đầy đủ |
+| `infrastructure/clients/data_api_client.py` | `batch_query_knowledge_bases()` đã hỗ trợ mode GraphRAG |
+| `infrastructure/clients/litellm_client.py` | Đã hỗ trợ OpenAI/Gemini |
+| `infrastructure/connectors/postgres/` | Schema, repositories giữ nguyên |
+| `core/agents/agent.py` | `ChatbotAgent` wrapper interface không đổi |
+| `core/agents/state.py` | `ChatbotState` TypedDict đã có `messages` với `add_messages` reducer |
+
+### Những gì THAY ĐỔI trong `core/agents/`
 
 ```
-[React Frontend]
-      ↕ HTTP / SSE
-[app/backend — Node.js/Express]  ← API Gateway, Auth, Rate Limit
-      ↕ HTTP proxy
-[agent-service — Python/FastAPI]  ← NEW: LangGraph ReAct Agent
-      ↕ HTTP
-[lightrag server — port 9621]    ← lightrag/api/lightrag_server.py
-      ↕ (internal)
-[PostgreSQL · Qdrant · Redis]
-```
-
-### Service responsibilities
-
-| Service | Role | Thay đổi |
-|---|---|---|
-| `agent-service` | LangGraph agent, tool execution | **Mới hoàn toàn** |
-| `app/backend` | API Gateway, proxy `/api/agent` | Sửa stub → proxy SSE |
-| `lightrag server` | Knowledge graph RAG | Thêm vào docker-compose |
-| `app/frontend` | Chat UI, Agent page | Thêm trang Agent Chat |
-| `data-api` | Document ingestion, KB mgmt | Không thay đổi |
-
----
-
-## 3. agent-service — Cấu trúc
-
-### Directory layout (chuẩn LangGraph application)
-
-```
-agent-service/
-├── src/
-│   ├── graph/
-│   │   ├── state.py          # AgentState TypedDict
-│   │   ├── builder.py        # build_agent_graph() → CompiledStateGraph
-│   │   └── nodes/
-│   │       ├── guardrail.py  # Input safety check
-│   │       └── agent_node.py # ReAct LLM node
-│   ├── tools/
-│   │   ├── registry.py       # get_tools() → list[@tool]
-│   │   ├── lightrag_tool.py  # ← v1: LightRAG search tool
-│   │   ├── data_tool.py      # ← v2: REST API query tool (stub)
-│   │   └── chart_tool.py     # ← v2: Chart JSON spec tool (stub)
-│   ├── api/
-│   │   ├── routes.py         # FastAPI: POST /invoke, POST /stream, GET /health
-│   │   └── schemas.py        # Pydantic: AgentRequest, AgentResponse, SSEEvent
-│   ├── clients/
-│   │   └── lightrag_client.py  # Async HTTP client for lightrag server
-│   ├── config.py             # Pydantic Settings từ .env
-│   └── main.py               # FastAPI app entry point
-├── tests/
-│   ├── test_lightrag_tool.py
-│   ├── test_graph.py
-│   └── test_api.py
-├── Dockerfile
-├── requirements.txt
-└── .env.sample
-```
-
-### Các dependencies chính
-
-```
-langgraph>=0.2
-langchain-core>=0.3
-langchain-openai>=0.2      # hoặc langchain-google-genai
-httpx>=0.27                # async HTTP client cho lightrag
-fastapi>=0.115
-uvicorn>=0.30
-pydantic-settings>=2.0
+core/agents/
+├── agent.py          ← không đổi
+├── graph_builder.py  ← SỬA: linear graph → ReAct graph
+├── state.py          ← không đổi
+├── nodes/
+│   ├── guardrail.py  ← không đổi
+│   └── rag_node.py   ← XOÁ (logic chuyển vào lightrag_tool)
+└── tools/            ← THƯ MỤC MỚI
+    ├── registry.py       # get_tools(client, kb_ids) → list
+    ├── lightrag_tool.py  # ← v1: factory tạo @tool có closure kb_ids
+    ├── data_tool.py      # ← v2: stub
+    └── chart_tool.py     # ← v2: stub
 ```
 
 ---
 
-## 4. LangGraph Graph Design
+## 3. LangGraph Graph Design
 
-### AgentState
+### Hiện trạng (linear)
 
-```python
-class AgentState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    thread_id: str
-    role: Literal["staff", "safety_expert", "admin", "leadership"]
+```
+START → [guardrail_node] → [rag_node] → END
 ```
 
-### Graph topology (ReAct)
+`rag_node` luôn retrieves context rồi generate — LLM không tự quyết định.
+
+### Sau khi sửa (ReAct)
 
 ```
 START
   ↓
-[guardrail_node]   — block unsafe input, set error message
-  ↓
-[agent_node]       — LLM với tools binding (create_react_agent)
-  ↓ (conditional edge)
-  ├─ tool_calls present → [tool_node] → loop về agent_node
-  └─ final answer       → END
+[guardrail_node]   — block unsafe input
+  ↓ (guardrail_passed=True)
+[react_agent]      — create_react_agent: LLM + tools
+  ↓ (conditional, tự động qua tools_condition)
+  ├─ tool_calls → [tool_node] → loop về react_agent
+  └─ final answer → END
 ```
 
-**Conditional edge logic** (tự động qua `tools_condition` của LangGraph):
-- LLM trả về `AIMessage` có `tool_calls` → chuyển sang `tool_node`
-- LLM trả về `AIMessage` không có `tool_calls` → END
+**Conditional edge:** nếu guardrail fail → END thẳng (trả error message từ guardrail).
 
-**max_iterations = 10** để tránh loop vô tận.
+**max_iterations = 10** để tránh infinite loop.
 
-### builder.py
+### graph_builder.py (sau khi sửa)
 
 ```python
-def build_agent_graph(config: AgentConfig) -> CompiledStateGraph:
-    llm = _build_llm(config)  # OpenAI hoặc Gemini qua env var
-    tools = get_tools(config)  # từ tools/registry.py
-    
-    agent = create_react_agent(
+def build_chatbot_graph(
+    llm_client: LiteLLMClient,
+    data_api_client: DataApiClient,
+    kb_ids: list[str],
+    model: str = "gemini/gemini-2.0-flash",
+    temperature: float = 0.7,
+    system_prompt: str = None,
+    checkpointer=None,
+    guardrail_node=None,
+) -> CompiledStateGraph:
+
+    llm = llm_client.get_langchain_llm(model=model, temperature=temperature)
+    tools = get_tools(data_api_client=data_api_client, kb_ids=kb_ids)
+
+    react_agent = create_react_agent(
         model=llm,
         tools=tools,
-        checkpointer=MemorySaver(),
+        checkpointer=checkpointer or MemorySaver(),
+        state_modifier=system_prompt,  # inject system prompt
     )
-    return agent
+
+    if guardrail_node is None:
+        guardrail_node = GuardrailNode()
+
+    builder = StateGraph(ChatbotState)
+    builder.add_node("guardrail", guardrail_node)
+    builder.add_node("react", react_agent)
+    builder.add_edge(START, "guardrail")
+    builder.add_conditional_edges(
+        "guardrail",
+        lambda s: "react" if s["guardrail_passed"] else END,
+    )
+    builder.add_edge("react", END)
+
+    return builder.compile()
 ```
+
+**Lưu ý:** `ChatbotAgent.stream()` hiện bypass graph để stream trực tiếp qua `_rag_node.stream()`. Sau khi sửa, streaming sẽ dùng `graph.astream_events()` — cần cập nhật phương thức `stream()` trong `agent.py`.
 
 ---
 
-## 5. Tool Design
+## 4. Tool Design
 
-### v1: lightrag_search
+### Tại sao dùng factory pattern
+
+`kb_ids` được cấu hình per-agent lúc runtime (lấy từ DB qua `AgentRepository`), không phải hardcode. Tool cần closure để capture `kb_ids` — LLM chỉ gọi `lightrag_search(query="...")` mà không cần biết KB nào.
+
+### v1: lightrag_tool.py
 
 ```python
-@tool
-async def lightrag_search(
-    query: str = Field(
-        description=(
-            "Câu hỏi tường minh, đầy đủ ngữ cảnh nghiệp vụ hàng không, "
-            "đã loại bỏ đại từ và từ viết tắt. "
-            "Ví dụ: thay 'nó quy định gì?' bằng "
-            "'ICAO Annex 13 quy định về điều tra sự cố và nghĩa vụ báo cáo của hãng bay'."
+from langchain_core.tools import tool
+from pydantic import Field
+
+def make_lightrag_tool(data_api_client: DataApiClient, kb_ids: list[str]):
+    """Factory: tạo tool có closure over kb_ids."""
+
+    @tool
+    async def lightrag_search(
+        query: str = Field(
+            description=(
+                "Câu hỏi tường minh, đầy đủ ngữ cảnh nghiệp vụ hàng không, "
+                "đã loại bỏ đại từ và từ viết tắt. "
+                "Ví dụ ĐÚNG: 'ICAO Annex 13 quy định về điều tra tai nạn hàng không'. "
+                "Ví dụ SAI: 'nó quy định gì về điều đó?'"
+            )
+        ),
+        mode: str = Field(
+            default="hybrid",
+            description="Chế độ tìm kiếm: 'hybrid' (mặc định), 'local', 'global', 'naive'",
+        ),
+    ) -> str:
+        """
+        Tìm kiếm trong knowledge base tài liệu an toàn hàng không VNA.
+        Dùng khi câu hỏi cần tra cứu quy trình, quy định pháp lý, văn bản ICAO,
+        thông tư CAAV, hoặc hướng dẫn nghiệp vụ nội bộ.
+        KHÔNG dùng cho câu hỏi chào hỏi, câu hỏi về lịch sử trò chuyện,
+        hoặc câu hỏi không liên quan đến tài liệu hàng không.
+        """
+        results = await data_api_client.batch_query_knowledge_bases(
+            kb_ids=kb_ids,
+            query_text=query,
+            top_k=10,
         )
-    ),
-    mode: Literal["naive", "local", "global", "hybrid"] = "hybrid",
-) -> str:
-    """
-    Tìm kiếm trong knowledge base tài liệu an toàn hàng không VNA.
-    Dùng khi cần tra cứu quy trình, quy định, văn bản pháp lý, 
-    hoặc hướng dẫn nghiệp vụ. KHÔNG dùng cho câu hỏi chung không 
-    liên quan đến tài liệu hàng không.
-    """
-    return await lightrag_client.query(query=query, mode=mode)
+        return _format_results(results)
+
+    return lightrag_search
+
+
+def _format_results(results: list[dict]) -> str:
+    """Format kết quả search thành string context cho LLM."""
+    parts = []
+    for r in results:
+        if not r.get("success"):
+            continue
+        data = r.get("data", {})
+        chunks = data.get("results") or data.get("chunks") or []
+        if isinstance(chunks, list):
+            for c in chunks:
+                text = c.get("parent_text") or c.get("content") or c.get("text", "")
+                if text:
+                    parts.append(text)
+        elif isinstance(data.get("context"), str):
+            parts.append(data["context"])
+    return "\n\n---\n\n".join(parts) if parts else "Không tìm thấy thông tin liên quan."
 ```
 
-**Cơ chế query rewriting:** `Field(description=...)` và docstring là instruction trực tiếp cho LLM khi điền argument — LLM tự reformulate câu hỏi gốc thành query tường minh trước khi call.
+**Cơ chế query rewriting:** `Field(description=...)` là instruction trực tiếp cho LLM khi điền argument. Docstring của tool hướng dẫn LLM khi nào nên gọi, khi nào không.
 
-### Tool Registry (extensibility pattern)
+### Tool Registry: registry.py
 
 ```python
-# tools/registry.py
-def get_tools(config: AgentConfig) -> list:
-    tools = [lightrag_search]           # v1
-    # tools += [data_query]             # v2: uncomment
-    # tools += [generate_chart]         # v2: uncomment
+def get_tools(data_api_client: DataApiClient, kb_ids: list[str]) -> list:
+    tools = [make_lightrag_tool(data_api_client, kb_ids)]
+    # tools.append(make_data_tool(...))   # v2: uncomment
+    # tools.append(make_chart_tool(...))  # v2: uncomment
     return tools
 ```
 
-### v2 stubs (dự trù sẵn, chưa implement)
+### v2 stubs
 
-`data_tool.py` và `chart_tool.py` tồn tại như file stub với `@tool` decorator và docstring mô tả interface. Không có logic thực, chỉ raise `NotImplementedError`. Điều này đảm bảo registry pattern hoạt động đúng khi v2 được implement.
-
----
-
-## 6. API Contract
-
-### POST /invoke (sync — dùng cho testing)
-
-```json
-// Request
-{ "question": "string", "thread_id": "uuid", "role": "staff" }
-
-// Response
-{
-  "answer": "string",
-  "citations": [{"source": "string", "section": "string", "snippet": "string"}],
-  "tools_used": ["lightrag_search"]
-}
-```
-
-### POST /stream (SSE — dùng cho production)
-
-```
-// Request: same as /invoke
-
-// SSE event stream:
-data: {"type": "tool_start", "name": "lightrag_search", "query": "...rewritten query..."}
-data: {"type": "delta", "text": "Theo "}
-data: {"type": "delta", "text": "ICAO Annex 13..."}
-data: {"type": "citation", "sources": [...]}
-data: {"type": "done", "tools_used": ["lightrag_search"]}
-
-// Error case:
-data: {"type": "error", "message": "Câu hỏi không phù hợp"}
-
-// v2 (dự trù, schema đã định nghĩa):
-data: {"type": "chart", "chartType": "bar", "data": [...], "title": "..."}
-```
-
-**Lý do dự trù `"chart"` event ngay từ v1:** Frontend đã có thể xử lý event type này (render Recharts) mà không cần thay đổi API contract khi v2 ra.
-
-### GET /health
-
-```json
-{ "status": "ok", "lightrag": "reachable" | "unreachable" }
-```
+`data_tool.py` và `chart_tool.py` tồn tại như file stub: `@tool` decorator, docstring mô tả interface, body raise `NotImplementedError`. Không được đăng ký trong `get_tools()` cho đến khi implement.
 
 ---
 
-## 7. Integration — app/backend (Node.js)
+## 5. Cập nhật agent.py — Streaming
 
-Thay đổi duy nhất: sửa `app/backend/src/routes/agent.ts` từ stub thành SSE proxy.
+Hiện tại `ChatbotAgent.stream()` bypass graph, gọi thẳng `_rag_node.stream()`. Sau khi xoá `rag_node`, phương thức này cần dùng `graph.astream_events()` để stream LLM tokens qua ReAct loop:
+
+```python
+async def stream(self, message, kb_ids, conversation_id=None, history=None):
+    """Stream via graph.astream_events — yields token strings."""
+    state = self._build_initial_state(message, kb_ids, history)
+    config = {"configurable": {"thread_id": conversation_id}} if conversation_id else {}
+
+    async for event in self.graph.astream_events(state, config=config, version="v2"):
+        if event["event"] == "on_chat_model_stream":
+            chunk = event["data"]["chunk"]
+            if chunk.content:
+                yield chunk.content
+```
+
+`ChatbotService.stream_chat()` không cần thay đổi — nó chỉ iterate `chatbot_agent.stream()` và yield `{"type": "delta", "content": chunk}`.
+
+---
+
+## 6. API Contract (không thay đổi)
+
+Endpoints hiện tại giữ nguyên hoàn toàn:
+
+```
+POST /api/v1/agents/{agent_id}/chat          — sync response
+POST /api/v1/agents/{agent_id}/chat/stream   — SSE streaming
+GET  /api/v1/agents                          — list agents
+POST /api/v1/agents                          — create agent
+POST /api/v1/agents/{agent_id}/kb            — link KB
+```
+
+SSE event format (không đổi):
+```
+data: {"type": "meta", "conversation_id": "..."}
+data: {"type": "delta", "content": "Theo "}
+data: {"type": "delta", "content": "ICAO Annex 13..."}
+data: [DONE]
+```
+
+---
+
+## 7. Integration với app/ frontend
+
+`app/backend/src/routes/agent.ts` là stub hiện tại. Sẽ được cập nhật để proxy tới `data-api` thay vì trả cứng "chưa kích hoạt":
 
 ```typescript
-// app/backend/src/routes/agent.ts
-router.post("/stream", async (req, res, next) => {
-  try {
-    const { question, role } = agentQuery.parse(req.body);
-    const threadId = req.headers["x-thread-id"] as string ?? randomUUID();
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-
-    const upstream = await fetch(`${config.AGENT_SERVICE_URL}/stream`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question, thread_id: threadId, role }),
-    });
-
-    // Pipe SSE stream trực tiếp về browser
-    upstream.body!.pipeTo(
-      new WritableStream({ write: (chunk) => res.write(chunk) })
-    ).finally(() => res.end());
-  } catch (err) {
-    next(err);
-  }
+// app/backend/src/routes/agent.ts — sửa stub thành proxy
+router.post("/:agentId/stream", async (req, res, next) => {
+  const { message, userId, conversationId } = req.body;
+  const upstream = await fetch(
+    `${DATA_API_URL}/api/v1/agents/${req.params.agentId}/chat/stream`,
+    { method: "POST", body: JSON.stringify({ message, user_id: userId, conversation_id: conversationId }) }
+  );
+  upstream.body!.pipeTo(new WritableStream({ write: (c) => res.write(c) }))
+    .finally(() => res.end());
 });
 ```
 
-Thêm `AGENT_SERVICE_URL=http://agent-service:8000` vào `.env`.
+`app/frontend` thêm trang `/agent` dùng lại Chat UI components, follow design system `DESIGN.md`.
 
 ---
 
-## 8. Frontend — Agent Chat Page
+## 8. Docker Compose
 
-Thêm trang `/agent` vào `app/frontend/src/pages/AgentChat.tsx`. Tái sử dụng Chat UI components hiện có, bổ sung:
-
-- Hiển thị `tool_start` event dạng spinner "Đang tra cứu tài liệu..."
-- Render `citation` event thành danh sách trích dẫn có thể expand
-- Handler cho `chart` event (v2): render `<Recharts/>` component
-- Follow design system `DESIGN.md`: cream background `#f7f4ed`, charcoal text `#1c1c1c`
-
----
-
-## 9. Docker Compose
-
-Thêm 2 services vào `docker-compose.yml`:
+Nếu dùng LightRAG server riêng (GraphRAG mode), thêm service vào `docker-compose.yaml`:
 
 ```yaml
-services:
-  # ... existing services ...
-
-  lightrag:
-    build: ./lightrag
-    ports: ["9621:9621"]
-    environment:
-      - LLM_BINDING=openai          # hoặc gemini
-      - LLM_MODEL=gpt-4o-mini
-      - EMBEDDING_MODEL=text-embedding-3-small
-    volumes:
-      - lightrag-data:/app/data
-
-  agent-service:
-    build: ./agent-service
-    ports: ["8000:8000"]
-    environment:
-      - LIGHTRAG_URL=http://lightrag:9621
-      - LLM_PROVIDER=openai          # hoặc gemini — dùng env var
-      - LLM_MODEL=gpt-4o-mini
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-    depends_on:
-      - lightrag
-
-volumes:
-  lightrag-data:
+lightrag:
+  build: ./lightrag
+  ports: ["9621:9621"]
+  environment:
+    - LLM_BINDING=openai
+    - LLM_MODEL=gpt-4o-mini
+    - EMBEDDING_MODEL=text-embedding-3-small
+  volumes:
+    - lightrag-data:/app/data
 ```
+
+`data-api` dùng `DataApiClient` gọi endpoint query có sẵn — `query_service.py` đã route đúng sang LightRAG theo `rag_mode` của KB config. Không cần thêm client mới.
 
 ---
 
-## 10. Error Handling
+## 9. Error Handling
 
 | Lỗi | Xử lý | User thấy |
 |---|---|---|
-| Guardrail fail | Trả lỗi ngay, không gọi LLM | SSE `{"type":"error","message":"Câu hỏi không phù hợp"}` |
-| LightRAG timeout (>10s) | Retry 1 lần, tool trả empty string | LLM trả lời "không tìm thấy thông tin trong tài liệu" |
-| LLM rate limit | Exponential backoff, max 3 retries | SSE error sau 3 lần thất bại |
-| Agent infinite loop | `max_iterations=10` trong graph config | Partial answer với warning |
-| LightRAG service down | Health check trả `"unreachable"`, 503 | "Dịch vụ tạm thời không khả dụng" |
-| Node.js → agent-service timeout | 30s timeout, close SSE | "Hết thời gian chờ" |
+| Guardrail fail | `guardrail_passed=False` → END với error message | SSE delta chứa error message |
+| LightRAG timeout | tool trả `"Không tìm thấy thông tin liên quan."` | LLM tự nói không có nguồn |
+| LLM rate limit | LiteLLMClient retry logic hiện có | SSE stream ngắt, client retry |
+| Agent infinite loop | `max_iterations=10` trong graph config | Partial answer |
+| KB không có dữ liệu | Tool trả empty, LLM tự nhận biết | "Tài liệu chưa có thông tin về vấn đề này" |
 
 ---
 
-## 11. Extensibility — Thêm tool v2
+## 10. Extensibility — Thêm tool v2
 
-Để thêm `data_query` tool ở v2:
-1. Viết `agent-service/src/tools/data_tool.py` với `@tool` decorator
-2. Uncomment 1 dòng trong `tools/registry.py`
-3. Thêm handler `"type": "data"` vào frontend nếu cần
+Để thêm `data_query` tool:
+1. Implement `data_tool.py` với `make_data_tool()` factory
+2. Uncomment 1 dòng trong `registry.py`
+3. Thêm handler cho event type mới ở frontend nếu cần
 
-Graph, API contract, Node.js proxy không cần thay đổi.
+Graph, API contract, `ChatbotService`, `ChatbotController` — không cần thay đổi.
 
 ---
 
-## 12. Out of Scope (v1)
+## 11. Out of Scope (v1)
 
 - Text-to-SQL / Data Lake query
-- Incident classification
 - Chart generation
+- Incident classification
 - OCR pipeline
-- Multi-user session isolation (dùng `thread_id` đơn giản)
-- Authentication tại agent-service (Node.js gateway đảm nhiệm)
+- Authentication (đã có ở app/backend gateway)
+- Multi-tenant session isolation nâng cao
